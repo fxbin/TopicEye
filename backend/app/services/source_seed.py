@@ -15,6 +15,9 @@ from app.schemas.source import normalize_api_source_config_value, normalize_sour
 logger = logging.getLogger(__name__)
 
 DEFAULT_SOURCE_SEED_PATH = Path(__file__).with_name("default_sources.json")
+LEGACY_DEFAULT_SOURCE_URL_MAP: dict[str, str] = {
+    "https://aihot.virxact.com/feed/all.xml": "https://aihot.news/feed/all.xml",
+}
 
 
 def _clean_text(value: Any) -> str | None:
@@ -83,9 +86,46 @@ async def seed_default_sources(db: AsyncSession, *, seed_path: Path = DEFAULT_SO
         return 0
 
     urls = [item["url"] for item in sources]
+    seed_url_set = set(urls)
     existing_result = await db.execute(select(Source).where(Source.url.in_(urls)))
     existing_sources = list(existing_result.scalars().all())
     existing_urls = {source.url for source in existing_sources}
+
+    mapped_legacy_urls = {
+        old_url: new_url for old_url, new_url in LEGACY_DEFAULT_SOURCE_URL_MAP.items() if new_url in seed_url_set
+    }
+    migrated = 0
+    if mapped_legacy_urls:
+        legacy_result = await db.execute(
+            select(Source)
+            .where(
+                Source.url.in_(list(mapped_legacy_urls)),
+                Source.owner_user_id.is_(None),
+                Source.scope == "system",
+            )
+            .order_by(Source.id.asc())
+        )
+        for legacy_source in legacy_result.scalars().all():
+            new_url = mapped_legacy_urls.get(legacy_source.url)
+            if not new_url:
+                continue
+            if new_url in existing_urls:
+                logger.warning(
+                    "Default source migration skipped: source_id=%s old_url=%s target_url=%s already exists",
+                    legacy_source.id,
+                    legacy_source.url,
+                    new_url,
+                )
+                continue
+            legacy_source.url = new_url
+            legacy_source.etag = None
+            legacy_source.last_modified = None
+            if legacy_source.enabled and legacy_source.status == SourceStatus.ERROR:
+                legacy_source.status = SourceStatus.ACTIVE
+                legacy_source.sync_error = None
+            existing_sources.append(legacy_source)
+            existing_urls.add(new_url)
+            migrated += 1
 
     max_order = int(await db.scalar(select(func.max(Source.sort_order))) or 0)
     next_order = max_order + 10
@@ -103,7 +143,9 @@ async def seed_default_sources(db: AsyncSession, *, seed_path: Path = DEFAULT_SO
         next_order += 10
         created += 1
 
-    if created:
+    if created or migrated:
         await db.flush()
+    if migrated:
+        logger.info("Default sources migrated (%d updated)", migrated)
     logger.info("Default sources seeded (%d new)", created)
     return created

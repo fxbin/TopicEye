@@ -2,7 +2,7 @@
   {
     "name": "AIHOT",
     "source_type": "RSS",
-    "url": "https://aihot.virxact.com/feed/all.xml",
+    "url": "https://aihot.news/feed/all.xml",
     "category": "AI",
     "platform": "RSS",
     "weight": 5,

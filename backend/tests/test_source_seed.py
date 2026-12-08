@@ -1,4 +1,5 @@
 import json
+import logging
 from datetime import UTC, datetime
 
 import pytest
@@ -6,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.database import Base
-from app.models.source import Source
+from app.models.source import Source, SourceStatus
 from app.models.user import User
 from app.services.source_seed import load_default_sources, seed_default_sources
 
@@ -118,6 +119,7 @@ async def test_seed_default_sources_migrates_legacy_system_aihot_url_without_dup
         await conn.run_sync(Base.metadata.create_all)
 
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    previous_sync_at = datetime(2026, 10, 1, 12, 0, 0)
     try:
         async with session_factory() as db:
             old_source = Source(
@@ -125,6 +127,9 @@ async def test_seed_default_sources_migrates_legacy_system_aihot_url_without_dup
                 url="https://aihot.virxact.com/feed/all.xml",
                 etag='"old-etag"',
                 last_modified="Mon, 01 Jan 2026 00:00:00 GMT",
+                status=SourceStatus.ERROR,
+                sync_error="old host timeout",
+                last_sync_at=previous_sync_at,
             )
             db.add(old_source)
             await db.commit()
@@ -141,7 +146,9 @@ async def test_seed_default_sources_migrates_legacy_system_aihot_url_without_dup
             assert rows[0].url == "https://aihot.news/feed/all.xml"
             assert rows[0].etag is None
             assert rows[0].last_modified is None
-            assert rows[0].last_sync_at is not None
+            assert rows[0].status == SourceStatus.ACTIVE
+            assert rows[0].sync_error is None
+            assert rows[0].last_sync_at == previous_sync_at
 
         async with session_factory() as db:
             created = await seed_default_sources(db, seed_path=seed_path)
@@ -197,7 +204,7 @@ async def test_seed_default_sources_does_not_mutate_private_user_source_with_leg
 
 
 @pytest.mark.asyncio
-async def test_seed_default_sources_skips_legacy_migration_when_new_system_url_exists(tmp_path):
+async def test_seed_default_sources_skips_legacy_migration_when_new_system_url_exists(tmp_path, caplog):
     seed_path = tmp_path / "sources.json"
     seed_path.write_text(
         json.dumps([{"name": "AIHOT", "source_type": "RSS", "url": "https://aihot.news/feed/all.xml"}]),
@@ -211,19 +218,78 @@ async def test_seed_default_sources_skips_legacy_migration_when_new_system_url_e
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     try:
         async with session_factory() as db:
-            db.add(Source(name="AIHOT Old", url="https://aihot.virxact.com/feed/all.xml"))
+            old_source = Source(name="AIHOT Old", url="https://aihot.virxact.com/feed/all.xml")
+            db.add(old_source)
             db.add(Source(name="AIHOT", url="https://aihot.news/feed/all.xml"))
             await db.commit()
+            old_id = old_source.id
 
+        with caplog.at_level(logging.WARNING, logger="app.services.source_seed"):
+            async with session_factory() as db:
+                created = await seed_default_sources(db, seed_path=seed_path)
+                await db.commit()
+                assert created == 0
+
+                urls = [row.url for row in (await db.execute(select(Source).order_by(Source.id.asc()))).scalars().all()]
+                assert urls == [
+                    "https://aihot.virxact.com/feed/all.xml",
+                    "https://aihot.news/feed/all.xml",
+                ]
+        assert any(
+            f"source_id={old_id}" in record.message and "https://aihot.news/feed/all.xml" in record.message
+            for record in caplog.records
+        )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_seed_default_sources_skips_legacy_migration_when_private_user_owns_target_url(tmp_path, caplog):
+    """目标 URL 已被用户私有源占用时不得迁移系统旧源，防止破坏全局 URL 唯一性并记录 warning。"""
+    seed_path = tmp_path / "sources.json"
+    seed_path.write_text(
+        json.dumps([{"name": "AIHOT", "source_type": "RSS", "url": "https://aihot.news/feed/all.xml"}]),
+        encoding="utf-8",
+    )
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
         async with session_factory() as db:
-            created = await seed_default_sources(db, seed_path=seed_path)
+            user = User(email="pro_user@example.com", password_hash="x")
+            db.add(user)
+            await db.flush()
+            old_system = Source(name="AIHOT", url="https://aihot.virxact.com/feed/all.xml")
+            db.add(old_system)
+            db.add(
+                Source(
+                    owner_user_id=user.id,
+                    scope="user",
+                    name="My AIHOT",
+                    url="https://aihot.news/feed/all.xml",
+                )
+            )
             await db.commit()
-            assert created == 0
+            old_id = old_system.id
 
-            urls = [row.url for row in (await db.execute(select(Source).order_by(Source.id.asc()))).scalars().all()]
-            assert urls == [
-                "https://aihot.virxact.com/feed/all.xml",
-                "https://aihot.news/feed/all.xml",
-            ]
+        with caplog.at_level(logging.WARNING, logger="app.services.source_seed"):
+            async with session_factory() as db:
+                created = await seed_default_sources(db, seed_path=seed_path)
+                await db.commit()
+                assert created == 0
+
+                rows = (await db.execute(select(Source).order_by(Source.id.asc()))).scalars().all()
+                assert len(rows) == 2
+                assert rows[0].id == old_id
+                assert rows[0].url == "https://aihot.virxact.com/feed/all.xml"
+                assert rows[1].scope == "user"
+                assert rows[1].url == "https://aihot.news/feed/all.xml"
+        assert any(
+            f"source_id={old_id}" in record.message and "https://aihot.news/feed/all.xml" in record.message
+            for record in caplog.records
+        )
     finally:
         await engine.dispose()

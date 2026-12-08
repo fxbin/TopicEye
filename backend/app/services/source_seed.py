@@ -90,36 +90,41 @@ async def seed_default_sources(db: AsyncSession, *, seed_path: Path = DEFAULT_SO
     existing_result = await db.execute(select(Source).where(Source.url.in_(urls)))
     existing_sources = list(existing_result.scalars().all())
     existing_urls = {source.url for source in existing_sources}
-    system_existing_urls = {
-        source.url for source in existing_sources if source.owner_user_id is None and source.scope == "system"
-    }
 
-    active_legacy_map = {
-        old_url: new_url
-        for old_url, new_url in LEGACY_DEFAULT_SOURCE_URL_MAP.items()
-        if new_url in seed_url_set and new_url not in system_existing_urls
+    mapped_legacy_urls = {
+        old_url: new_url for old_url, new_url in LEGACY_DEFAULT_SOURCE_URL_MAP.items() if new_url in seed_url_set
     }
     migrated = 0
-    if active_legacy_map:
+    if mapped_legacy_urls:
         legacy_result = await db.execute(
             select(Source)
             .where(
-                Source.url.in_(list(active_legacy_map)),
+                Source.url.in_(list(mapped_legacy_urls)),
                 Source.owner_user_id.is_(None),
                 Source.scope == "system",
             )
             .order_by(Source.id.asc())
         )
         for legacy_source in legacy_result.scalars().all():
-            new_url = active_legacy_map.get(legacy_source.url)
-            if not new_url or new_url in system_existing_urls:
+            new_url = mapped_legacy_urls.get(legacy_source.url)
+            if not new_url:
+                continue
+            if new_url in existing_urls:
+                logger.warning(
+                    "Default source migration skipped: source_id=%s old_url=%s target_url=%s already exists",
+                    legacy_source.id,
+                    legacy_source.url,
+                    new_url,
+                )
                 continue
             legacy_source.url = new_url
             legacy_source.etag = None
             legacy_source.last_modified = None
+            if legacy_source.enabled and legacy_source.status == SourceStatus.ERROR:
+                legacy_source.status = SourceStatus.ACTIVE
+                legacy_source.sync_error = None
             existing_sources.append(legacy_source)
             existing_urls.add(new_url)
-            system_existing_urls.add(new_url)
             migrated += 1
 
     max_order = int(await db.scalar(select(func.max(Source.sort_order))) or 0)

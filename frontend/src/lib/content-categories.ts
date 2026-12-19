@@ -19,13 +19,14 @@ export function mergeCategoryOptions(
   names: string[],
   items: CategoryLike[],
 ): string[] {
-  const merged = new Set(existing);
+  const isNonblank = (name?: string | null): name is string => !!name?.trim();
+  const merged = new Set(existing.filter(isNonblank));
   merged.add('全部');
   names.forEach((name) => {
-    if (name) merged.add(name);
+    if (isNonblank(name)) merged.add(name);
   });
   items.forEach((item) => {
-    if (item.category) merged.add(item.category);
+    if (isNonblank(item.category)) merged.add(item.category);
   });
   return [
     '全部',

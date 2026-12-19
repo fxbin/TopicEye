@@ -82,6 +82,11 @@ describe('相对时间（固定 now）', () => {
     expect(timeAgoShort(ago(3 * 86_400_000))).toBe('3天前');
   });
 
+  it('invalid dates use existing fallback values', () => {
+    expect(timeAgo('not-a-date')).toBe('');
+    expect(timeAgoShort('not-a-date')).toBe('-');
+  });
+
   it('isToday 判断是否当天', () => {
     expect(isToday(NOW.toISOString())).toBe(true);
     expect(isToday('2020-01-01T00:00:00')).toBe(false);

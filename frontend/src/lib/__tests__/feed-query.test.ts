@@ -34,6 +34,17 @@ describe('mergeCategoryOptions', () => {
     expect(result).toEqual(['全部', 'AI']);
   });
 
+  it('忽略三个来源里的纯空白分类，同时保留非空分类原值', () => {
+    const result = mergeCategoryOptions(
+      ['全部', '', 'AI'],
+      ['  ', 'AI', '  Keep Me '],
+      [{ category: '　' }, { category: null }, { category: '中文' }],
+    );
+    expect(result[0]).toBe('全部');
+    expect(new Set(result.slice(1))).toEqual(new Set(['AI', '  Keep Me ', '中文']));
+    expect(result).toHaveLength(4);
+  });
+
   it('没有输入时只返回「全部」', () => {
     expect(mergeCategoryOptions([], [], [])).toEqual(['全部']);
   });

@@ -26,6 +26,7 @@ export function timeAgo(dateStr: string | null | undefined): string {
     const date = parseUTC(dateStr);
     const now = new Date();
     const diffMs = now.getTime() - date.getTime();
+    if (Number.isNaN(diffMs)) return '';
     const seconds = Math.floor(diffMs / 1000);
     if (seconds < 60) return '刚刚';
     const minutes = Math.floor(seconds / 60);
@@ -49,6 +50,7 @@ export function timeAgoShort(dateStr: string | null | undefined): string {
   if (!dateStr) return '-';
   try {
     const diff = Date.now() - parseUTC(dateStr).getTime();
+    if (Number.isNaN(diff)) return '-';
     if (diff < 0) return '-';
     if (diff < 60_000) return '刚刚';
     if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}分钟前`;
